@@ -52,3 +52,5 @@ Chessy supports external interfaces through standard protocols:
 
 - **UCI:** Standard Universal Chess Interface protocol.
 - **API:** JSON Lines protocol over stdin/stdout.
+
+An example fully working interface is [Chessy-UI](https://github.com/batata123muitoboa-dot/Chessy-UI).
