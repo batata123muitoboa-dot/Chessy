@@ -1,0 +1,20 @@
+# Build directories
+build/
+cmake-build-*/
+out/
+
+# Compiled binaries and objects
+*.o
+*.obj
+*.exe
+*.out
+
+# IDE / Editor files
+.vscode/
+.idea/
+*.swp
+*~
+
+# OS files
+.DS_Store
+Thumbs.db
