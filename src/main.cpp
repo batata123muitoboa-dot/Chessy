@@ -1,7 +1,10 @@
 #include "chessy/board.hpp"
 #include "chessy/engine.hpp"
 
+#include <algorithm>
+#include <bit>
 #include <chrono>
+#include <iomanip>
 #include <iostream>
 #include <optional>
 #include <sstream>
@@ -28,8 +31,18 @@ struct CliOptions {
     int maxMoves = 200;
     std::optional<chessy::Color> aiColor;
     std::string initialFen;
+    int perftDepth = 0;
     bool showHelp = false;
 };
+
+bool isThreefoldRepetition(const std::vector<std::uint64_t>& history, std::uint64_t key) {
+    int count = 0;
+    for (auto h : history) {
+        if (h == key && ++count >= 3)
+            return true;
+    }
+    return false;
+}
 
 std::string statusToString(chessy::GameStatus status) {
     switch (status) {
@@ -53,13 +66,42 @@ std::string jsonEscape(const std::string& s) {
     return out;
 }
 
+std::string castlingToString(std::uint8_t castling) {
+    if (castling == chessy::NoCastling)
+        return "-";
+    std::string out;
+    if (castling & chessy::WhiteKingside)  out += 'K';
+    if (castling & chessy::WhiteQueenside) out += 'Q';
+    if (castling & chessy::BlackKingside)  out += 'k';
+    if (castling & chessy::BlackQueenside) out += 'q';
+    return out;
+}
+
+int materialCp(const chessy::Board& board, chessy::Color color) {
+    return std::popcount(board.getPieces(color, chessy::PieceType::Pawn)) * 100 +
+           std::popcount(board.getPieces(color, chessy::PieceType::Knight)) * 320 +
+           std::popcount(board.getPieces(color, chessy::PieceType::Bishop)) * 330 +
+           std::popcount(board.getPieces(color, chessy::PieceType::Rook)) * 500 +
+           std::popcount(board.getPieces(color, chessy::PieceType::Queen)) * 900;
+}
+
 void printApiState(const chessy::Board& board,
                    const std::string& lastMove = "",
-                   const std::optional<chessy::SearchResult>& aiInfo = std::nullopt) {
+                   const std::optional<chessy::SearchResult>& aiInfo = std::nullopt,
+                   long long timeMs = -1,
+                   bool threefoldDraw = false) {
     auto legal = board.generateLegalMoves();
     auto st = board.status();
-    int staticEval = chessy::Engine::evaluate(board);
+    if (threefoldDraw && st != chessy::GameStatus::Checkmate && st != chessy::GameStatus::Stalemate)
+        st = chessy::GameStatus::Draw;
+    int staticEval = chessy::Engine::evaluateStrong(board);
     int whiteEval = board.sideToMove() == chessy::Color::White ? staticEval : -staticEval;
+    int wMat = materialCp(board, chessy::Color::White);
+    int bMat = materialCp(board, chessy::Color::Black);
+    int ep = board.enPassantSquare();
+
+    std::ostringstream hashOss;
+    hashOss << std::hex << std::setfill('0') << std::setw(16) << board.zobristHash();
 
     std::cout << "{";
     std::cout << "\"ok\":true";
@@ -68,6 +110,14 @@ void printApiState(const chessy::Board& board,
     std::cout << ",\"status\":\"" << statusToString(st) << "\"";
     std::cout << ",\"inCheck\":" << (board.isInCheck(board.sideToMove()) ? "true" : "false");
     std::cout << ",\"evalCp\":" << (aiInfo ? aiInfo->scoreCp : whiteEval);
+    std::cout << ",\"staticEvalCp\":" << whiteEval;
+    std::cout << ",\"halfmoveClock\":" << board.halfmoveClock();
+    std::cout << ",\"fullmoveNumber\":" << board.fullmoveNumber();
+    std::cout << ",\"castling\":\"" << castlingToString(board.castlingRights()) << "\"";
+    std::cout << ",\"enPassant\":\"" << (ep >= 0 ? chessy::squareToString(ep) : "-") << "\"";
+    std::cout << ",\"zobrist\":\"" << hashOss.str() << "\"";
+    std::cout << ",\"material\":{\"whiteCp\":" << wMat << ",\"blackCp\":" << bMat
+              << ",\"diffCp\":" << (wMat - bMat) << "}";
 
     if (!lastMove.empty())
         std::cout << ",\"lastMove\":\"" << jsonEscape(lastMove) << "\"";
@@ -78,6 +128,10 @@ void printApiState(const chessy::Board& board,
         if (aiInfo->elo > 0)
             std::cout << ",\"elo\":" << aiInfo->elo;
         std::cout << ",\"nodes\":" << aiInfo->nodes;
+        if (timeMs >= 0) {
+            long long nps = timeMs > 0 ? static_cast<long long>((aiInfo->nodes * 1000ULL) / timeMs) : 0;
+            std::cout << ",\"timeMs\":" << timeMs << ",\"nps\":" << nps;
+        }
     }
 
     std::cout << ",\"legalMoves\":[";
@@ -86,6 +140,19 @@ void printApiState(const chessy::Board& board,
         std::cout << "\"" << chessy::moveToUci(legal[i]) << "\"";
     }
     std::cout << "]}\n" << std::flush;
+}
+
+bool parseIntArg(const std::string& s, int& out) {
+    try {
+        std::size_t pos = 0;
+        int val = std::stoi(s, &pos);
+        if (pos != s.size())
+            return false;
+        out = val;
+        return true;
+    } catch (...) {
+        return false;
+    }
 }
 
 void printUsage(const char* prog) {
@@ -99,6 +166,7 @@ void printUsage(const char* prog) {
               << "  --delay <ms>        Delay between moves in ai-vs-ai mode (default: 350)\n"
               << "  --max-moves <n>     Max half-moves in ai-vs-ai mode (default: 200)\n"
               << "  --fen <fen>         Start from a custom FEN position\n"
+              << "  --perft <depth>     Run perft node-count benchmark and exit\n"
               << "  --uci               Shortcut for --mode uci\n"
               << "  --json, --api       Shortcut for --mode api\n"
               << "  -h, --help          Show this help message\n";
@@ -134,17 +202,44 @@ bool parseArgs(int argc, char** argv, CliOptions& opts) {
                 return false;
             }
         } else if (arg == "--elo" && i + 1 < argc) {
-            opts.elo = std::clamp(std::stoi(argv[++i]), chessy::Engine::kMinElo, chessy::Engine::kMaxElo);
+            int val = 0;
+            if (!parseIntArg(argv[++i], val)) {
+                std::cerr << "Invalid --elo value: " << argv[i] << "\n";
+                return false;
+            }
+            opts.elo = std::clamp(val, chessy::Engine::kMinElo, chessy::Engine::kMaxElo);
             opts.useElo = true;
         } else if (arg == "--depth" && i + 1 < argc) {
-            opts.depth = std::max(1, std::stoi(argv[++i]));
+            int val = 0;
+            if (!parseIntArg(argv[++i], val)) {
+                std::cerr << "Invalid --depth value: " << argv[i] << "\n";
+                return false;
+            }
+            opts.depth = std::max(1, val);
             opts.useElo = false;
         } else if (arg == "--delay" && i + 1 < argc) {
-            opts.delayMs = std::max(0, std::stoi(argv[++i]));
+            int val = 0;
+            if (!parseIntArg(argv[++i], val)) {
+                std::cerr << "Invalid --delay value: " << argv[i] << "\n";
+                return false;
+            }
+            opts.delayMs = std::max(0, val);
         } else if (arg == "--max-moves" && i + 1 < argc) {
-            opts.maxMoves = std::max(1, std::stoi(argv[++i]));
+            int val = 0;
+            if (!parseIntArg(argv[++i], val)) {
+                std::cerr << "Invalid --max-moves value: " << argv[i] << "\n";
+                return false;
+            }
+            opts.maxMoves = std::max(1, val);
         } else if (arg == "--fen" && i + 1 < argc) {
             opts.initialFen = argv[++i];
+        } else if (arg == "--perft" && i + 1 < argc) {
+            int val = 0;
+            if (!parseIntArg(argv[++i], val) || val < 1) {
+                std::cerr << "Invalid --perft depth: " << argv[i] << "\n";
+                return false;
+            }
+            opts.perftDepth = val;
         } else {
             std::cerr << "Unknown or incomplete option: " << arg << "\n";
             return false;
@@ -211,7 +306,11 @@ int runPlayerMode(chessy::Board& board, const CliOptions& opts) {
             board.reset();
             continue;
         } else if (input == "undo") {
-            if (!history.empty()) {
+            if (opts.aiColor && history.size() >= 2 && board.sideToMove() != *opts.aiColor) {
+                history.pop_back();
+                board = history.back();
+                history.pop_back();
+            } else if (!history.empty() && (!opts.aiColor || board.sideToMove() == *opts.aiColor)) {
                 board = history.back();
                 history.pop_back();
             } else {
@@ -249,7 +348,11 @@ int runPlayerMode(chessy::Board& board, const CliOptions& opts) {
 
 int runAutomatedMode(chessy::Board& board, const CliOptions& opts) {
     chessy::Engine engine;
-    std::cout << "Chessy 0.2.0 (Automated AI vs AI, depth=" << opts.depth << ")\n";
+    std::vector<std::uint64_t> positionHistory{board.zobristHash()};
+    if (opts.useElo)
+        std::cout << "Chessy 0.2.0 (Automated AI vs AI, elo=" << opts.elo << ")\n";
+    else
+        std::cout << "Chessy 0.2.0 (Automated AI vs AI, depth=" << opts.depth << ")\n";
 
     for (int ply = 1; ply <= opts.maxMoves; ++ply) {
         board.print();
@@ -260,12 +363,16 @@ int runAutomatedMode(chessy::Board& board, const CliOptions& opts) {
                       << " wins!\n";
             return 0;
         }
-        if (st == chessy::GameStatus::Stalemate || st == chessy::GameStatus::Draw) {
-            std::cout << "Game drawn (" << statusToString(st) << ").\n";
+        if (st == chessy::GameStatus::Stalemate || st == chessy::GameStatus::Draw ||
+            isThreefoldRepetition(positionHistory, board.zobristHash())) {
+            std::cout << "Game drawn (" << (st == chessy::GameStatus::Stalemate ? "stalemate" : "draw") << ").\n";
             return 0;
         }
 
-        auto res = engine.searchBestMove(board, opts.depth);
+        engine.setGameHistory(positionHistory);
+        auto res = opts.useElo
+            ? engine.searchBestMoveByElo(board, opts.elo)
+            : engine.searchBestMove(board, opts.depth);
         if (res.bestMove.from < 0)
             break;
 
@@ -275,6 +382,7 @@ int runAutomatedMode(chessy::Board& board, const CliOptions& opts) {
                   << " | eval=" << res.scoreCp << "cp | nodes=" << res.nodes << "\n";
 
         board.makeMove(res.bestMove);
+        positionHistory.push_back(board.zobristHash());
 
         if (opts.delayMs > 0)
             std::this_thread::sleep_for(std::chrono::milliseconds(opts.delayMs));
@@ -287,6 +395,9 @@ int runAutomatedMode(chessy::Board& board, const CliOptions& opts) {
 
 int runUciMode(chessy::Board& board, const CliOptions& opts) {
     chessy::Engine engine;
+    std::vector<std::uint64_t> positionHistory{board.zobristHash()};
+    int uciElo = chessy::Engine::kMaxElo;
+    bool useUciElo = false;
     std::string line;
 
     while (std::getline(std::cin, line)) {
@@ -298,21 +409,34 @@ int runUciMode(chessy::Board& board, const CliOptions& opts) {
         if (cmd == "uci") {
             std::cout << "id name Chessy 0.2.0\n"
                       << "id author Chessy\n"
+                      << "option name Elo type spin default 2200 min 100 max 2200\n"
                       << "uciok\n" << std::flush;
         } else if (cmd == "isready") {
             std::cout << "readyok\n" << std::flush;
+        } else if (cmd == "setoption") {
+            std::string tok, name, val;
+            while (iss >> tok) {
+                if (tok == "name") iss >> name;
+                else if (tok == "value") iss >> val;
+            }
+            if ((name == "Elo" || name == "UCI_Elo") && parseIntArg(val, uciElo)) {
+                uciElo = std::clamp(uciElo, chessy::Engine::kMinElo, chessy::Engine::kMaxElo);
+                useUciElo = true;
+            }
         } else if (cmd == "ucinewgame") {
             board.reset();
+            positionHistory = {board.zobristHash()};
         } else if (cmd == "position") {
             std::string sub;
             iss >> sub;
+            bool inMoves = false;
             if (sub == "startpos") {
                 board.reset();
             } else if (sub == "fen") {
                 std::string fen, tok;
                 for (int i = 0; i < 6 && (iss >> tok); ++i) {
                     if (tok == "moves") {
-                        // Put back conceptually by handling moves below
+                        inMoves = true;
                         break;
                     }
                     if (!fen.empty()) fen += ' ';
@@ -321,28 +445,54 @@ int runUciMode(chessy::Board& board, const CliOptions& opts) {
                 board.fromFEN(fen);
             }
 
+            positionHistory = {board.zobristHash()};
             std::string tok;
-            bool inMoves = false;
             while (iss >> tok) {
-                if (tok == "moves") {
-                    inMoves = true;
+                if (!inMoves) {
+                    if (tok == "moves")
+                        inMoves = true;
                     continue;
                 }
-                if (inMoves) {
-                    chessy::Move m = chessy::uciToMove(tok);
-                    if (m.from >= 0)
-                        board.makeMove(m);
-                }
+                chessy::Move m = chessy::uciToMove(tok);
+                if (m.from >= 0 && board.makeMove(m))
+                    positionHistory.push_back(board.zobristHash());
             }
         } else if (cmd == "go") {
-            int depth = opts.depth;
+            int depth = -1;
+            int movetime = -1;
+            int wtime = -1, btime = -1, winc = 0, binc = 0;
+            bool infinite = false;
             std::string tok;
             while (iss >> tok) {
-                if (tok == "depth" && (iss >> depth)) {
-                    depth = std::max(1, depth);
-                }
+                if (tok == "depth") iss >> depth;
+                else if (tok == "movetime") iss >> movetime;
+                else if (tok == "wtime") iss >> wtime;
+                else if (tok == "btime") iss >> btime;
+                else if (tok == "winc") iss >> winc;
+                else if (tok == "binc") iss >> binc;
+                else if (tok == "infinite") infinite = true;
             }
-            auto res = engine.searchBestMove(board, depth);
+
+            engine.setGameHistory(positionHistory);
+            chessy::SearchResult res;
+            if (useUciElo && depth < 0 && movetime < 0 && wtime < 0 && btime < 0) {
+                res = engine.searchBestMoveByElo(board, uciElo);
+            } else {
+                int timeBudgetMs = 0;
+                int searchDepth = depth > 0 ? depth : 16;
+                if (movetime > 0) {
+                    timeBudgetMs = std::max(10, movetime - 15);
+                } else if (wtime >= 0 || btime >= 0) {
+                    int myTime = board.sideToMove() == chessy::Color::White ? wtime : btime;
+                    int myInc  = board.sideToMove() == chessy::Color::White ? winc  : binc;
+                    if (myTime > 0)
+                        timeBudgetMs = std::max(20, myTime / 28 + (myInc * 3) / 4);
+                } else if (!infinite && depth < 0) {
+                    searchDepth = opts.depth;
+                    timeBudgetMs = 1500;
+                }
+                res = engine.searchBestMove(board, searchDepth, timeBudgetMs);
+            }
             std::cout << "info depth " << res.depth
                       << " score cp " << res.scoreCp
                       << " nodes " << res.nodes
@@ -357,6 +507,7 @@ int runUciMode(chessy::Board& board, const CliOptions& opts) {
 
 int runApiMode(chessy::Board& board, const CliOptions& opts) {
     chessy::Engine engine;
+    std::vector<std::uint64_t> positionHistory{board.zobristHash()};
     std::string line;
 
     while (std::getline(std::cin, line)) {
@@ -366,14 +517,17 @@ int runApiMode(chessy::Board& board, const CliOptions& opts) {
             continue;
 
         if (cmd == "state") {
-            printApiState(board);
+            printApiState(board, "", std::nullopt, -1,
+                          isThreefoldRepetition(positionHistory, board.zobristHash()));
         } else if (cmd == "reset") {
             board.reset();
+            positionHistory = {board.zobristHash()};
             printApiState(board);
         } else if (cmd == "fen") {
             std::string fen;
             std::getline(iss >> std::ws, fen);
             if (board.fromFEN(fen)) {
+                positionHistory = {board.zobristHash()};
                 printApiState(board);
             } else {
                 std::cout << "{\"ok\":false,\"error\":\"Invalid FEN\"}\n" << std::flush;
@@ -383,7 +537,9 @@ int runApiMode(chessy::Board& board, const CliOptions& opts) {
             iss >> uci;
             chessy::Move m = chessy::uciToMove(uci);
             if (m.from >= 0 && board.makeMove(m)) {
-                printApiState(board, uci);
+                positionHistory.push_back(board.zobristHash());
+                printApiState(board, uci, std::nullopt, -1,
+                              isThreefoldRepetition(positionHistory, board.zobristHash()));
             } else {
                 std::cout << "{\"ok\":false,\"error\":\"Illegal move\"}\n" << std::flush;
             }
@@ -392,10 +548,18 @@ int runApiMode(chessy::Board& board, const CliOptions& opts) {
             bool forceElo = opts.useElo;
             std::string tok;
             if (iss >> tok) {
-                if (tok == "elo" && (iss >> param)) {
+                if (tok == "elo") {
+                    std::string valStr;
+                    if (!(iss >> valStr) || !parseIntArg(valStr, param)) {
+                        std::cout << "{\"ok\":false,\"error\":\"Invalid elo parameter\"}\n" << std::flush;
+                        continue;
+                    }
                     forceElo = true;
                 } else {
-                    param = std::stoi(tok);
+                    if (!parseIntArg(tok, param)) {
+                        std::cout << "{\"ok\":false,\"error\":\"Invalid ai parameter\"}\n" << std::flush;
+                        continue;
+                    }
                     forceElo = (param >= chessy::Engine::kMinElo);
                 }
             }
@@ -404,32 +568,53 @@ int runApiMode(chessy::Board& board, const CliOptions& opts) {
                 printApiState(board);
                 continue;
             }
+            engine.setGameHistory(positionHistory);
+            auto t0 = std::chrono::steady_clock::now();
             auto res = forceElo
                 ? engine.searchBestMoveByElo(board, param)
                 : engine.searchBestMove(board, std::max(1, param));
+            auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - t0).count();
             std::string uci = chessy::moveToUci(res.bestMove);
             board.makeMove(res.bestMove);
-            printApiState(board, uci, res);
+            positionHistory.push_back(board.zobristHash());
+            printApiState(board, uci, res, elapsedMs,
+                          isThreefoldRepetition(positionHistory, board.zobristHash()));
         } else if (cmd == "hint") {
             int param = opts.useElo ? opts.elo : opts.depth;
             bool forceElo = opts.useElo;
             std::string tok;
             if (iss >> tok) {
-                if (tok == "elo" && (iss >> param)) {
+                if (tok == "elo") {
+                    std::string valStr;
+                    if (!(iss >> valStr) || !parseIntArg(valStr, param)) {
+                        std::cout << "{\"ok\":false,\"error\":\"Invalid elo parameter\"}\n" << std::flush;
+                        continue;
+                    }
                     forceElo = true;
                 } else {
-                    param = std::stoi(tok);
+                    if (!parseIntArg(tok, param)) {
+                        std::cout << "{\"ok\":false,\"error\":\"Invalid hint parameter\"}\n" << std::flush;
+                        continue;
+                    }
                     forceElo = (param >= chessy::Engine::kMinElo);
                 }
             }
+            engine.setGameHistory(positionHistory);
+            auto t0 = std::chrono::steady_clock::now();
             auto res = forceElo
                 ? engine.searchBestMoveByElo(board, param)
                 : engine.searchBestMove(board, std::max(1, param));
+            auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - t0).count();
+            long long nps = elapsedMs > 0 ? static_cast<long long>((res.nodes * 1000ULL) / elapsedMs) : 0;
             std::cout << "{\"ok\":true,\"bestMove\":\"" << chessy::moveToUci(res.bestMove)
                       << "\",\"scoreCp\":" << res.scoreCp
                       << ",\"depth\":" << res.depth
                       << ",\"elo\":" << res.elo
-                      << ",\"nodes\":" << res.nodes << "}\n" << std::flush;
+                      << ",\"nodes\":" << res.nodes
+                      << ",\"timeMs\":" << elapsedMs
+                      << ",\"nps\":" << nps << "}\n" << std::flush;
         } else if (cmd == "quit") {
             break;
         } else {
@@ -455,6 +640,17 @@ int main(int argc, char** argv) {
     if (!opts.initialFen.empty() && !board.fromFEN(opts.initialFen)) {
         std::cerr << "Invalid initial FEN.\n";
         return 1;
+    }
+
+    if (opts.perftDepth > 0) {
+        auto t0 = std::chrono::steady_clock::now();
+        std::uint64_t nodes = board.perft(opts.perftDepth);
+        auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t0).count();
+        long long nps = ms > 0 ? static_cast<long long>((nodes * 1000ULL) / ms) : 0;
+        std::cout << "perft(" << opts.perftDepth << ") = " << nodes
+                  << " nodes (" << ms << " ms, " << nps << " nps)\n";
+        return 0;
     }
 
     if (opts.mode == RunMode::Automated && !opts.aiColor)

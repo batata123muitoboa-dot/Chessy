@@ -27,6 +27,8 @@ public:
     static int evaluate(const Board& board);
     static int evaluateStrong(const Board& board);
 
+    void setGameHistory(const std::vector<std::uint64_t>& hashes);
+
     SearchResult searchBestMove(const Board& board, int depth = 6, int maxTimeMs = 1500);
     SearchResult searchBestMoveByElo(const Board& board, int elo);
 
@@ -46,15 +48,21 @@ private:
     };
 
     static constexpr int kMaxPly = 64;
+    static constexpr int kMaxHistory = 512;
     static constexpr std::size_t kTTSize = 1 << 19; // 524,288 entries
 
     std::vector<TTEntry> tt;
+    std::vector<std::uint64_t> gameHistory;
+    std::array<std::uint64_t, kMaxHistory + kMaxPly> pathHashes{};
+    int pathBase = 0;
     std::array<std::array<Move, 2>, kMaxPly> killers{};
     std::array<std::array<std::array<int, 64>, 64>, 2> history{};
     std::uint64_t nodesVisited = 0;
     std::chrono::steady_clock::time_point searchDeadline{};
     bool timeLimited = false;
     bool stopped = false;
+
+    bool isRepetition(std::uint64_t key, int ply) const;
 
     // Legacy search (used to keep Elo 100..1600 identical to previous behavior)
     int negamaxLegacy(const Board& board, int depth, int alpha, int beta, int ply, bool useQuiescence);

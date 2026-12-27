@@ -34,6 +34,7 @@ public:
     GameStatus status() const;
     std::uint64_t zobristHash() const;
     bool hasNonPawnMaterial(Color color) const;
+    std::uint64_t perft(int depth) const;
 
     Color sideToMove() const;
     std::uint8_t castlingRights() const;

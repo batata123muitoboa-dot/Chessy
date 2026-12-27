@@ -159,6 +159,25 @@ int scoreFromTT(int score, int ply) {
 
 Engine::Engine() : tt(kTTSize) {}
 
+void Engine::setGameHistory(const std::vector<std::uint64_t>& hashes) {
+    gameHistory = hashes;
+}
+
+bool Engine::isRepetition(std::uint64_t key, int ply) const {
+    const int limit = pathBase + ply;
+    int count = 0;
+    for (int i = limit - 2; i >= 0; i -= 2) {
+        if (pathHashes[i] == key) {
+            if (i >= pathBase)
+                return true;
+            ++count;
+            if (count >= 2)
+                return true;
+        }
+    }
+    return false;
+}
+
 int Engine::evaluate(const Board& board) {
     int whiteScore = 0;
     int blackScore = 0;
@@ -198,15 +217,11 @@ int Engine::evaluateStrong(const Board& board) {
              std::popcount(board.getPieces(Color::Black, PieceType::Knight));
     phase = std::min(phase, 24);
 
-    for (int sq = 0; sq < 64; ++sq) {
-        Piece p = board.getPiece(sq);
-        if (!p)
-            continue;
-
-        int base = kPieceValues[static_cast<int>(p.type)];
-        int mgPst = pstBonus(p.type, p.color, sq, false);
-        int egPst = (p.type == PieceType::King)
-            ? pstBonus(PieceType::King, p.color, sq, true)
+    const auto evalPiece = [&](Color color, PieceType type, int sq) {
+        int base = kPieceValues[static_cast<int>(type)];
+        int mgPst = pstBonus(type, color, sq, false);
+        int egPst = (type == PieceType::King)
+            ? pstBonus(PieceType::King, color, sq, true)
             : mgPst;
 
         int mgExtra = 0;
@@ -214,27 +229,24 @@ int Engine::evaluateStrong(const Board& board) {
         int file = sq % 8;
         int rank = sq / 8;
 
-        if (p.type == PieceType::Pawn) {
-            Bitboard ownPawns = (p.color == Color::White) ? wPawns : bPawns;
-            Bitboard enemyPawns = (p.color == Color::White) ? bPawns : wPawns;
+        if (type == PieceType::Pawn) {
+            Bitboard ownPawns = (color == Color::White) ? wPawns : bPawns;
+            Bitboard enemyPawns = (color == Color::White) ? bPawns : wPawns;
             Bitboard fMask = fileMask(file);
 
-            // Doubled pawn penalty
             if (std::popcount(ownPawns & fMask) > 1) {
                 mgExtra -= 12;
                 egExtra -= 18;
             }
-            // Isolated pawn penalty
             Bitboard adjFiles = (file > 0 ? fileMask(file - 1) : 0ULL) |
                                 (file < 7 ? fileMask(file + 1) : 0ULL);
             if (!(ownPawns & adjFiles)) {
                 mgExtra -= 14;
                 egExtra -= 16;
             }
-            // Passed pawn bonus
             Bitboard frontSpan = 0;
             Bitboard filesSpan = fMask | adjFiles;
-            if (p.color == Color::White) {
+            if (color == Color::White) {
                 for (int r = rank + 1; r < 8; ++r)
                     frontSpan |= (0xFFULL << (r * 8));
             } else {
@@ -242,26 +254,54 @@ int Engine::evaluateStrong(const Board& board) {
                     frontSpan |= (0xFFULL << (r * 8));
             }
             if (!(enemyPawns & filesSpan & frontSpan)) {
-                int advRank = (p.color == Color::White) ? rank : (7 - rank);
+                int advRank = (color == Color::White) ? rank : (7 - rank);
                 mgExtra += kPassedPawnBonus[advRank] / 2;
                 egExtra += kPassedPawnBonus[advRank];
             }
-        } else if (p.type == PieceType::Rook) {
+        } else if (type == PieceType::Rook) {
             Bitboard fMask = fileMask(file);
-            Bitboard ownPawns = (p.color == Color::White) ? wPawns : bPawns;
-            Bitboard enemyPawns = (p.color == Color::White) ? bPawns : wPawns;
+            Bitboard ownPawns = (color == Color::White) ? wPawns : bPawns;
+            Bitboard enemyPawns = (color == Color::White) ? bPawns : wPawns;
             if (!(ownPawns & fMask)) {
                 mgExtra += (!(enemyPawns & fMask)) ? 22 : 12;
                 egExtra += (!(enemyPawns & fMask)) ? 18 : 10;
             }
+            if ((color == Color::White && rank == 6) || (color == Color::Black && rank == 1)) {
+                mgExtra += 20;
+                egExtra += 25;
+            }
+        } else if (type == PieceType::King) {
+            // Pawn shield in middlegame
+            Bitboard ownPawns = (color == Color::White) ? wPawns : bPawns;
+            Bitboard shieldFiles = fileMask(file) |
+                                   (file > 0 ? fileMask(file - 1) : 0ULL) |
+                                   (file < 7 ? fileMask(file + 1) : 0ULL);
+            int r1 = (color == Color::White) ? rank + 1 : rank - 1;
+            int r2 = (color == Color::White) ? rank + 2 : rank - 2;
+            if (r1 >= 0 && r1 < 8)
+                mgExtra += 10 * std::popcount(ownPawns & shieldFiles & (0xFFULL << (r1 * 8)));
+            if (r2 >= 0 && r2 < 8)
+                mgExtra += 5 * std::popcount(ownPawns & shieldFiles & (0xFFULL << (r2 * 8)));
         }
 
-        if (p.color == Color::White) {
+        if (color == Color::White) {
             mgWhite += base + mgPst + mgExtra;
             egWhite += base + egPst + egExtra;
         } else {
             mgBlack += base + mgPst + mgExtra;
             egBlack += base + egPst + egExtra;
+        }
+    };
+
+    for (Color color : {Color::White, Color::Black}) {
+        for (PieceType type : {PieceType::Pawn, PieceType::Knight, PieceType::Bishop,
+                              PieceType::Rook, PieceType::Queen, PieceType::King}) {
+            Bitboard bb = board.getPieces(color, type);
+            while (bb) {
+                int sq = std::countr_zero(bb);
+                evalPiece(color, type, sq);
+                bb &= bb - 1;
+            }
         }
     }
 
@@ -420,40 +460,36 @@ bool Engine::isTimeUp() {
 
 void Engine::orderMovesStrong(const Board& board, std::vector<Move>& moves,
                               const Move& ttMove, int ply) const {
+    const std::size_t n = std::min<std::size_t>(moves.size(), 256);
     const int sideIdx = static_cast<int>(board.sideToMove());
-    std::vector<int> scores(moves.size());
+    std::array<std::pair<int, Move>, 256> scored{};
 
-    for (std::size_t i = 0; i < moves.size(); ++i) {
+    for (std::size_t i = 0; i < n; ++i) {
         const Move& m = moves[i];
+        int sc;
         if (m == ttMove) {
-            scores[i] = 10'000'000;
+            sc = 10'000'000;
         } else {
             int cap = moveCaptureScore(board, m);
             if (cap > 0) {
-                scores[i] = 1'000'000 + cap;
+                sc = 1'000'000 + cap;
             } else if (ply < kMaxPly && m == killers[ply][0]) {
-                scores[i] = 900'000;
+                sc = 900'000;
             } else if (ply < kMaxPly && m == killers[ply][1]) {
-                scores[i] = 800'000;
+                sc = 800'000;
             } else {
-                scores[i] = history[sideIdx][m.from][m.to];
+                sc = history[sideIdx][m.from][m.to];
             }
         }
+        scored[i] = {sc, m};
     }
 
-    std::vector<std::size_t> idx(moves.size());
-    for (std::size_t i = 0; i < idx.size(); ++i)
-        idx[i] = i;
-
-    std::sort(idx.begin(), idx.end(), [&](std::size_t a, std::size_t b) {
-        return scores[a] > scores[b];
+    std::sort(scored.begin(), scored.begin() + n, [](const auto& a, const auto& b) {
+        return a.first > b.first;
     });
 
-    std::vector<Move> ordered;
-    ordered.reserve(moves.size());
-    for (std::size_t i : idx)
-        ordered.push_back(moves[i]);
-    moves.swap(ordered);
+    for (std::size_t i = 0; i < n; ++i)
+        moves[i] = scored[i].second;
 }
 
 int Engine::quiescenceStrong(const Board& board, int alpha, int beta, int ply) {
@@ -464,6 +500,11 @@ int Engine::quiescenceStrong(const Board& board, int alpha, int beta, int ply) {
     int standPat = evaluateStrong(board);
     if (standPat >= beta)
         return beta;
+
+    // Delta pruning: if even a queen gain cannot raise alpha (when not in check)
+    if (standPat + 950 < alpha && !board.isInCheck(board.sideToMove()))
+        return alpha;
+
     if (alpha < standPat)
         alpha = standPat;
 
@@ -471,15 +512,16 @@ int Engine::quiescenceStrong(const Board& board, int alpha, int beta, int ply) {
         return standPat;
 
     auto moves = board.generateLegalMoves();
-    orderMovesStrong(board, moves, Move{}, ply);
-
-    for (const Move& move : moves) {
+    moves.erase(std::remove_if(moves.begin(), moves.end(), [&](const Move& move) {
         bool isCapture = static_cast<bool>(board.getPiece(move.to)) ||
                          (move.to == board.enPassantSquare() &&
                           board.getPiece(move.from).type == PieceType::Pawn);
-        if (!isCapture && move.promotion == PieceType::None)
-            continue;
+        return !isCapture && move.promotion == PieceType::None;
+    }), moves.end());
 
+    orderMovesStrong(board, moves, Move{}, ply);
+
+    for (const Move& move : moves) {
         Board next = board;
         next.makeMoveUnchecked(move);
         int score = -quiescenceStrong(next, -beta, -alpha, ply + 1);
@@ -504,6 +546,12 @@ int Engine::alphaBetaStrong(const Board& board, int depth, int alpha, int beta,
     if (board.halfmoveClock() >= 100)
         return 0;
 
+    const std::uint64_t key = board.zobristHash();
+    if (ply > 0 && isRepetition(key, ply))
+        return 0;
+    if (pathBase + ply < static_cast<int>(pathHashes.size()))
+        pathHashes[pathBase + ply] = key;
+
     const bool inCheck = board.isInCheck(board.sideToMove());
     if (inCheck && ply < kMaxPly - 2)
         ++depth;
@@ -511,7 +559,6 @@ int Engine::alphaBetaStrong(const Board& board, int depth, int alpha, int beta,
     if (depth <= 0)
         return quiescenceStrong(board, alpha, beta, ply);
 
-    const std::uint64_t key = board.zobristHash();
     TTEntry& ttEntry = tt[key & (kTTSize - 1)];
     Move ttMove{};
 
@@ -569,11 +616,16 @@ int Engine::alphaBetaStrong(const Board& board, int depth, int alpha, int beta,
         next.makeMoveUnchecked(move);
 
         int score;
-        // Late Move Reductions (LMR)
+        // Late Move Reductions (LMR) + Principal Variation Search (PVS)
         if (i >= 3 && depth >= 3 && !inCheck && isQuiet) {
             int reduction = (i >= 8 && depth >= 5) ? 2 : 1;
             score = -alphaBetaStrong(next, depth - 1 - reduction, -alpha - 1, -alpha, ply + 1, true);
             if (!stopped && score > alpha) {
+                score = -alphaBetaStrong(next, depth - 1, -beta, -alpha, ply + 1, true);
+            }
+        } else if (i > 0) {
+            score = -alphaBetaStrong(next, depth - 1, -alpha - 1, -alpha, ply + 1, true);
+            if (!stopped && score > alpha && score < beta) {
                 score = -alphaBetaStrong(next, depth - 1, -beta, -alpha, ply + 1, true);
             }
         } else {
@@ -608,7 +660,8 @@ int Engine::alphaBetaStrong(const Board& board, int depth, int alpha, int beta,
     else if (bestScore >= beta)
         flag = TTFlag::Lower;
 
-    if (ttEntry.key != key || ttEntry.depth <= depth) {
+    if (ttEntry.key != key || ttEntry.depth < depth ||
+        (ttEntry.depth == depth && (flag == TTFlag::Exact || ttEntry.flag != TTFlag::Exact))) {
         ttEntry = {key, bestMove, scoreToTT(bestScore, ply), depth, flag};
     }
 
@@ -626,6 +679,13 @@ SearchResult Engine::searchBestMove(const Board& board, int depth, int maxTimeMs
     for (auto& s : history)
         for (auto& row : s)
             row.fill(0);
+
+    const std::size_t keepCount = std::min<std::size_t>(gameHistory.size(), kMaxHistory);
+    const std::size_t offset = gameHistory.size() - keepCount;
+    for (std::size_t i = 0; i < keepCount; ++i)
+        pathHashes[i] = gameHistory[offset + i];
+    pathBase = static_cast<int>(keepCount);
+    pathHashes[pathBase] = board.zobristHash();
 
     SearchResult result;
     auto legal = board.generateLegalMoves();
@@ -645,34 +705,64 @@ SearchResult Engine::searchBestMove(const Board& board, int depth, int maxTimeMs
         auto moves = legal;
         orderMovesStrong(board, moves, ttMove, 0);
 
-        int alpha = -kInfinity;
-        int beta = kInfinity;
+        const int openingWindow = (board.fullmoveNumber() <= 3) ? 12 : 0;
+        int delta = 35;
+        int alpha = (d >= 4 && openingWindow == 0) ? std::max(-kInfinity, bestScore - delta) : -kInfinity;
+        int beta  = (d >= 4 && openingWindow == 0) ? std::min(kInfinity, bestScore + delta) : kInfinity;
+
         Move iterBest = moves.front();
         int iterBestScore = -kInfinity;
         std::vector<std::pair<Move, int>> scored;
-        const int openingWindow = (board.fullmoveNumber() <= 3) ? 12 : 0;
 
-        for (const Move& m : moves) {
-            Board next = board;
-            next.makeMoveUnchecked(m);
-            int searchAlpha = (iterBestScore > -kInfinity)
-                ? (iterBestScore - openingWindow - 1)
-                : alpha;
-            int sc = -alphaBetaStrong(next, d - 1, -beta, -searchAlpha, 1, true);
+        while (true) {
+            scored.clear();
+            iterBestScore = -kInfinity;
+            int localAlpha = alpha;
+
+            for (const Move& m : moves) {
+                Board next = board;
+                next.makeMoveUnchecked(m);
+                int searchAlpha = (iterBestScore > -kInfinity)
+                    ? std::min(localAlpha, iterBestScore - openingWindow - 1)
+                    : localAlpha;
+                int sc = -alphaBetaStrong(next, d - 1, -beta, -searchAlpha, 1, true);
+                if (stopped)
+                    break;
+
+                scored.push_back({m, sc});
+                if (sc > iterBestScore) {
+                    iterBestScore = sc;
+                    iterBest = m;
+                }
+                if (iterBestScore > localAlpha)
+                    localAlpha = iterBestScore;
+            }
+
             if (stopped)
                 break;
 
-            scored.push_back({m, sc});
-            if (sc > iterBestScore) {
-                iterBestScore = sc;
-                iterBest = m;
+            if (iterBestScore <= alpha && alpha > -kInfinity) {
+                delta *= 2;
+                alpha = (delta >= 800) ? -kInfinity : std::max(-kInfinity, iterBestScore - delta);
+                continue;
             }
-            if (iterBestScore > alpha)
-                alpha = iterBestScore;
+            if (iterBestScore >= beta && beta < kInfinity) {
+                delta *= 2;
+                beta = (delta >= 800) ? kInfinity : std::min(kInfinity, iterBestScore + delta);
+                continue;
+            }
+            break;
         }
 
-        if (stopped)
+        if (stopped) {
+            if (completedDepth == 0 && !scored.empty()) {
+                bestMove = iterBest;
+                bestScore = iterBestScore;
+            } else if (completedDepth == 0) {
+                bestMove = moves.front();
+            }
             break;
+        }
 
         if (openingWindow > 0 && !scored.empty()) {
             std::vector<Move> top;

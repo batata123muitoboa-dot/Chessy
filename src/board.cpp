@@ -522,42 +522,33 @@ std::vector<Move> Board::generatePseudoLegalMoves() const {
     std::vector<Move> moves;
     moves.reserve(48);
 
-    for (int square = 0; square < 64; ++square) {
-        Piece piece = getPiece(square);
-
-        if (!piece || piece.color != side)
-            continue;
-
-        switch (piece.type) {
-            case PieceType::Pawn:
-                addPawnMoves(moves, square);
-                break;
-
-            case PieceType::Knight:
-                addLeaperMoves(moves, square, knightOffsets, 8);
-                break;
-
-            case PieceType::Bishop:
-                addSlidingMoves(moves, square, bishopDirections, 4);
-                break;
-
-            case PieceType::Rook:
-                addSlidingMoves(moves, square, rookDirections, 4);
-                break;
-
-            case PieceType::Queen:
-                addSlidingMoves(moves, square, queenDirections, 8);
-                break;
-
-            case PieceType::King:
-                addLeaperMoves(moves, square, kingOffsets, 8);
-                addCastlingMoves(moves, square);
-                break;
-
-            default:
-                break;
+    auto forEachBit = [](Bitboard bb, auto&& fn) {
+        while (bb) {
+            int sq = std::countr_zero(bb);
+            fn(sq);
+            bb &= bb - 1;
         }
-    }
+    };
+
+    forEachBit(bitboards[index(side, PieceType::Pawn)], [&](int sq) {
+        addPawnMoves(moves, sq);
+    });
+    forEachBit(bitboards[index(side, PieceType::Knight)], [&](int sq) {
+        addLeaperMoves(moves, sq, knightOffsets, 8);
+    });
+    forEachBit(bitboards[index(side, PieceType::Bishop)], [&](int sq) {
+        addSlidingMoves(moves, sq, bishopDirections, 4);
+    });
+    forEachBit(bitboards[index(side, PieceType::Rook)], [&](int sq) {
+        addSlidingMoves(moves, sq, rookDirections, 4);
+    });
+    forEachBit(bitboards[index(side, PieceType::Queen)], [&](int sq) {
+        addSlidingMoves(moves, sq, queenDirections, 8);
+    });
+    forEachBit(bitboards[index(side, PieceType::King)], [&](int sq) {
+        addLeaperMoves(moves, sq, kingOffsets, 8);
+        addCastlingMoves(moves, sq);
+    });
 
     return moves;
 }
@@ -674,6 +665,21 @@ bool Board::hasNonPawnMaterial(Color color) const {
            getPieces(color, PieceType::Bishop) ||
            getPieces(color, PieceType::Rook) ||
            getPieces(color, PieceType::Queen);
+}
+
+std::uint64_t Board::perft(int depth) const {
+    if (depth <= 0)
+        return 1;
+    auto legal = generateLegalMoves();
+    if (depth == 1)
+        return legal.size();
+    std::uint64_t nodes = 0;
+    for (const Move& m : legal) {
+        Board next = *this;
+        next.makeMoveUnchecked(m);
+        nodes += next.perft(depth - 1);
+    }
+    return nodes;
 }
 
 void Board::makeNullMove() {
