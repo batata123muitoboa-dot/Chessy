@@ -1,4 +1,4 @@
-# <div align="center">Chessy</div>
+# <div align="center">Chessy 1.1</div>
 
 <p align="center">
   A lightweight chess engine written in C++20, with an estimated playing strength of 1800–2200 Elo.
